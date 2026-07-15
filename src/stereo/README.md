@@ -163,15 +163,18 @@ else:
 
 ## Memory Management
 
-### GPU Memory Pool
-- Configurable VRAM limit (default: 2GB)
-- Pinned memory limit (default: 512MB)
-- Automatic eviction on pressure
+### GPU Buffer Ownership
+- `GPUBufferManager` owns stereo frame, census, cost-volume, path, disparity, and depth buffers.
+- Buffers are allocated once per image shape/disparity range and reused across frames.
+- CPU camera frames enter through manager-owned pinned input buffers.
+- GPU pipeline methods return manager-owned CuPy arrays; CPU conversion belongs at explicit UI/export boundaries.
+- OAK-D rectification remains on-device and custom SGM consumes `rectifiedLeft`/`rectifiedRight`.
 
-### Zero-Copy Transfers
-- Pinned memory for faster CPU-GPU transfers
-- Async transfers with CUDA streams
-- Reduces H2D/D2H latency
+```python
+gpu_manager = engine.gpu_manager
+depth_gpu = engine.compute_depth(left, right, baseline_m, fx)
+assert depth_gpu is gpu_manager.depth_buffer
+```
 
 ## Testing
 

@@ -78,7 +78,8 @@ def census_transform_cpu(left: np.ndarray, right: np.ndarray, window_size: int =
     return left_census, right_census
 
 
-def census_transform_gpu(left: np.ndarray, right: np.ndarray, window_size: int = 5) -> tuple:
+def census_transform_gpu(left, right, window_size: int = 5,
+                         left_out=None, right_out=None) -> tuple:
     """
     Compute census transform on GPU using CuPy RawKernel.
     
@@ -100,27 +101,23 @@ def census_transform_gpu(left: np.ndarray, right: np.ndarray, window_size: int =
         logger.warning("CuPy not available, falling back to CPU")
         return census_transform_cpu(left, right, window_size)
     
+    if not isinstance(left, cp.ndarray) or not isinstance(right, cp.ndarray):
+        raise TypeError("census_transform_gpu requires GPU-owned CuPy arrays")
+
     H, W = left.shape
     half = window_size // 2
-    
-    # Convert to GPU arrays
-    left_gpu = cp.asarray(left, dtype=cp.uint8)
-    right_gpu = cp.asarray(right, dtype=cp.uint8)
-    
-    # Pad images on GPU
-    left_padded = cp.pad(left_gpu, half, mode='reflect')
-    right_padded = cp.pad(right_gpu, half, mode='reflect')
-    
-    # Initialize census arrays on GPU
-    left_census = cp.zeros((H, W), dtype=cp.uint64)
-    right_census = cp.zeros((H, W), dtype=cp.uint64)
+
+    if left_out is None:
+        left_out = cp.empty((H, W), dtype=cp.uint64)
+    if right_out is None:
+        right_out = cp.empty((H, W), dtype=cp.uint64)
     
     # CuPy RawKernel for census transform with shared memory optimization
     census_kernel = cp.RawKernel(r'''
     extern "C" __global__
     void census_transform_kernel(
-        const unsigned char* __restrict__ left_padded,
-        const unsigned char* __restrict__ right_padded,
+        const unsigned char* __restrict__ left,
+        const unsigned char* __restrict__ right,
         unsigned long long* __restrict__ left_census,
         unsigned long long* __restrict__ right_census,
         const int H, const int W, const int window_size, const int half
@@ -130,28 +127,8 @@ def census_transform_gpu(left: np.ndarray, right: np.ndarray, window_size: int =
         
         if (i >= H || j >= W) return;
         
-        const int pi = i + half;
-        const int pj = j + half;
-        const int padded_W = W + 2 * half;
-        
-        // Shared memory for window data (coalesced loads)
-        __shared__ unsigned char s_left[16][16];
-        __shared__ unsigned char s_right[16][16];
-        
-        const int tx = threadIdx.x;
-        const int ty = threadIdx.y;
-        
-        // Load window into shared memory
-        if (ty < window_size && tx < window_size) {
-            const int nwi = pi + ty - half;
-            const int nwj = pj + tx - half;
-            s_left[ty][tx] = left_padded[nwi * padded_W + nwj];
-            s_right[ty][tx] = right_padded[nwi * padded_W + nwj];
-        }
-        __syncthreads();
-        
-        const unsigned char center_left = s_left[half][half];
-        const unsigned char center_right = s_right[half][half];
+        const unsigned char center_left = left[i * W + j];
+        const unsigned char center_right = right[i * W + j];
         
         unsigned long long census_left = 0;
         unsigned long long census_right = 0;
@@ -161,8 +138,15 @@ def census_transform_gpu(left: np.ndarray, right: np.ndarray, window_size: int =
             for (int wj = 0; wj < window_size; wj++) {
                 if (wi == half && wj == half) continue;
                 
-                const unsigned char val_left = s_left[wi][wj];
-                const unsigned char val_right = s_right[wi][wj];
+                int ni = i + wi - half;
+                int nj = j + wj - half;
+                if (ni < 0) ni = -ni;
+                if (nj < 0) nj = -nj;
+                if (ni >= H) ni = 2 * H - ni - 2;
+                if (nj >= W) nj = 2 * W - nj - 2;
+
+                const unsigned char val_left = left[ni * W + nj];
+                const unsigned char val_right = right[ni * W + nj];
                 
                 if (val_left >= center_left) {
                     census_left |= (1ULL << bit_idx);
@@ -186,8 +170,8 @@ def census_transform_gpu(left: np.ndarray, right: np.ndarray, window_size: int =
     
     census_kernel(
         grid_size, block_size,
-        (left_padded, right_padded, left_census, right_census, 
+        (left, right, left_out, right_out,
          H, W, window_size, half)
     )
     
-    return left_census, right_census
+    return left_out, right_out

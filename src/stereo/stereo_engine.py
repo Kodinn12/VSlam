@@ -1,6 +1,7 @@
 """Unified stereo engine interface with CPU/GPU auto-selection."""
 
 import numpy as np
+from ..core.memory_manager import GPUBufferManager
 from ..utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -24,7 +25,8 @@ class StereoEngine:
     whether the system is running in CPU-only or GPU-accelerated mode.
     """
     
-    def __init__(self, config: dict, acceleration_mode: str = 'auto'):
+    def __init__(self, config: dict, acceleration_mode: str = 'auto',
+                 gpu_manager: GPUBufferManager | None = None):
         """
         Initialize stereo engine.
         
@@ -38,6 +40,7 @@ class StereoEngine:
         self.config = config
         self.acceleration_mode = acceleration_mode
         self.pipeline = None
+        self.gpu_manager = gpu_manager
         
         # Auto-detect acceleration mode if requested
         if acceleration_mode == 'auto':
@@ -51,7 +54,8 @@ class StereoEngine:
         # Initialize appropriate pipeline
         if self.acceleration_mode == 'full_gpu':
             if USE_CUPY:
-                self.pipeline = StereoPipelineGPU(config)
+                self.pipeline = StereoPipelineGPU(config, gpu_manager=gpu_manager)
+                self.gpu_manager = self.pipeline.gpu_manager
                 logger.info("Stereo engine: GPU SGM pipeline")
             else:
                 logger.warning("GPU mode requested but CuPy not available, falling back to CPU")
@@ -81,8 +85,8 @@ class StereoEngine:
         
         Returns
         -------
-        np.ndarray
-            Depth map (H, W), float32 (meters)
+        np.ndarray or cp.ndarray
+            Depth map (H, W), float32. GPU mode returns manager-owned memory.
         """
         if self.pipeline is None:
             raise RuntimeError("Stereo pipeline not initialized")
@@ -112,8 +116,8 @@ class StereoEngine:
         
         Returns
         -------
-        np.ndarray
-            Disparity map (H, W), float32 (pixels)
+        np.ndarray or cp.ndarray
+            Disparity map (H, W), float32. GPU mode returns manager-owned memory.
         """
         if self.pipeline is None:
             raise RuntimeError("Stereo pipeline not initialized")
