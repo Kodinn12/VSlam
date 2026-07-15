@@ -19,6 +19,7 @@ class OakDStereoManager:
 
     def __init__(self, config: dict):
         self.config = config
+        self.depth_source = config.get("depth_source", "oakd_hardware")
         self.fps = config.get("camera_fps", 60)
         dres = config.get("depth_resolution", (640, 400))
         self.proc_w, self.proc_h = int(dres[0]), int(dres[1])
@@ -109,6 +110,7 @@ class OakDStereoManager:
 
         self._q_depth = stereo.depth.createOutputQueue(maxSize=qsize, blocking=False)
         self._q_left = stereo.rectifiedLeft.createOutputQueue(maxSize=qsize, blocking=False)
+        self._q_right = stereo.rectifiedRight.createOutputQueue(maxSize=qsize, blocking=False)
 
         # IMU
         if self.config.get("enable_imu", True):
@@ -134,12 +136,24 @@ class OakDStereoManager:
 
     def get_frames(self):
         left_msg = self._q_left.tryGet()
-        depth_msg = self._q_depth.tryGet()
-        if left_msg is None or depth_msg is None:
+        if left_msg is None:
             return None, None
         left_gray = left_msg.getCvFrame()
         if left_gray.ndim == 3:
             left_gray = cv2.cvtColor(left_gray, cv2.COLOR_BGR2GRAY)
+
+        if self.depth_source != "oakd_hardware":
+            right_msg = self._q_right.tryGet()
+            if right_msg is None:
+                return None, None
+            right_gray = right_msg.getCvFrame()
+            if right_gray.ndim == 3:
+                right_gray = cv2.cvtColor(right_gray, cv2.COLOR_BGR2GRAY)
+            return left_gray, right_gray
+
+        depth_msg = self._q_depth.tryGet()
+        if depth_msg is None:
+            return None, None
         depth_np = depth_msg.getFrame().astype(np.float32) / 1000.0
         depth_np[depth_np <= 0.0] = 0.0
         if USE_CUPY:

@@ -3,6 +3,7 @@
 import numpy as np
 import logging
 from typing import Dict, Any, Optional
+from ..core.memory_manager import GPUBufferManager
 from ..utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -45,7 +46,10 @@ class GPUAccelerationManager:
         self.config = config
         self.acceleration_mode = config.get('acceleration_mode', 'full_gpu')
         self.gpu_memory_pool = None
+        self.buffer_manager = None
         self._setup_gpu_memory()
+        if USE_CUPY and self.acceleration_mode != 'cpu_only':
+            self.buffer_manager = GPUBufferManager(config)
         
     def _setup_gpu_memory(self):
         """Setup GPU memory management with aggressive optimization settings."""

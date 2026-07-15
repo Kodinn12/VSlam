@@ -83,8 +83,8 @@ def bilateral_filter_cpu(disparity: np.ndarray, image: np.ndarray = None,
     return filtered
 
 
-def bilateral_filter_gpu(disparity: np.ndarray, image: np.ndarray = None,
-                        spatial_sigma: float = 2.0, range_sigma: float = 10.0) -> np.ndarray:
+def bilateral_filter_gpu(disparity, image=None, spatial_sigma: float = 2.0,
+                         range_sigma: float = 10.0, out=None):
     """
     Edge-preserving bilateral filter on GPU.
     
@@ -108,21 +108,23 @@ def bilateral_filter_gpu(disparity: np.ndarray, image: np.ndarray = None,
         logger.warning("CuPy not available, falling back to CPU")
         return bilateral_filter_cpu(disparity, image, spatial_sigma, range_sigma)
     
+    if not isinstance(disparity, cp.ndarray):
+        raise TypeError("bilateral_filter_gpu requires a GPU-owned disparity array")
+    if image is not None and not isinstance(image, cp.ndarray):
+        raise TypeError("bilateral_filter_gpu requires a GPU-owned guide image")
+
     H, W = disparity.shape
     window_size = 5
     half = window_size // 2
-    
-    # Convert to GPU arrays
-    disparity_gpu = cp.asarray(disparity, dtype=cp.float32)
-    
+
     # If no image provided, use disparity for range filter
     if image is None:
-        image_gpu = disparity_gpu.astype(cp.uint8)
+        raise ValueError("A uint8 GPU guide image is required")
     else:
-        image_gpu = cp.asarray(image, dtype=cp.uint8)
-    
-    # Initialize filtered array
-    filtered = cp.zeros((H, W), dtype=cp.float32)
+        image_gpu = image
+
+    if out is None:
+        out = cp.empty((H, W), dtype=cp.float32)
     
     # CuPy RawKernel for bilateral filter with shared memory optimization
     bilateral_kernel = cp.RawKernel(r'''
@@ -207,8 +209,8 @@ def bilateral_filter_gpu(disparity: np.ndarray, image: np.ndarray = None,
     
     bilateral_kernel(
         grid_size, block_size,
-        (disparity_gpu, image_gpu, filtered, H, W, 
+        (disparity, image_gpu, out, H, W,
          spatial_sigma, range_sigma, window_size, half)
     )
     
-    return filtered
+    return out

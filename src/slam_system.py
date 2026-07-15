@@ -442,7 +442,11 @@ class RobustStereoSLAM:
         if current_source == 'custom_sgm':
             print(" [STEREO] Initializing custom SGM stereo engine")
             stereo_mode = 'full_gpu' if self.accel_config['use_cupy'] else 'cpu_only'
-            self.stereo_engine = StereoEngine(config, acceleration_mode=stereo_mode)
+            self.stereo_engine = StereoEngine(
+                config,
+                acceleration_mode=stereo_mode,
+                gpu_manager=self.gpu_manager.buffer_manager,
+            )
         elif current_source == 'ultimate_stereo':
             print(" [STEREO] Initializing Ultimate Zero-Noise Stereo Processor")
             from .camera.ultimate_stereo import UltimateStereoProcessor

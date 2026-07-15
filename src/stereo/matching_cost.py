@@ -51,8 +51,8 @@ def hamming_cost_cpu(left_census: np.ndarray, right_census: np.ndarray,
     return cost_volume
 
 
-def hamming_cost_gpu(left_census: np.ndarray, right_census: np.ndarray,
-                     max_disparity: int) -> np.ndarray:
+def hamming_cost_gpu(left_census, right_census, max_disparity: int,
+                     out=None):
     """
     Compute Hamming distance cost volume on GPU.
     
@@ -74,10 +74,12 @@ def hamming_cost_gpu(left_census: np.ndarray, right_census: np.ndarray,
         logger.warning("CuPy not available, falling back to CPU")
         return hamming_cost_cpu(left_census, right_census, max_disparity)
     
+    if not isinstance(left_census, cp.ndarray) or not isinstance(right_census, cp.ndarray):
+        raise TypeError("hamming_cost_gpu requires GPU-owned CuPy arrays")
+
     H, W = left_census.shape
-    
-    # Initialize cost volume on GPU
-    cost_volume = cp.zeros((H, W, max_disparity), dtype=cp.uint16)
+    if out is None:
+        out = cp.empty((H, W, max_disparity), dtype=cp.uint16)
     
     # CuPy RawKernel for Hamming cost computation with shared memory
     hamming_kernel = cp.RawKernel(r'''
@@ -96,27 +98,11 @@ def hamming_cost_gpu(left_census: np.ndarray, right_census: np.ndarray,
         
         const int j_right = j - d;
         
-        // Shared memory for census values (coalesced loads)
-        __shared__ unsigned long long s_left[16][16];
-        __shared__ unsigned long long s_right[16][16];
-        
-        const int tx = threadIdx.x;
-        const int ty = threadIdx.y;
-        
-        // Load census values into shared memory
-        s_left[ty][tx] = left_census[i * W + j];
-        if (j_right >= 0 && j_right < W) {
-            s_right[ty][tx] = right_census[i * W + j_right];
-        } else {
-            s_right[ty][tx] = 0;
-        }
-        __syncthreads();
-        
         if (j_right < 0) {
             cost_volume[i * W * max_disparity + j * max_disparity + d] = 65535;
         } else {
-            const unsigned long long left_val = s_left[ty][tx];
-            const unsigned long long right_val = s_right[ty][tx];
+            const unsigned long long left_val = left_census[i * W + j];
+            const unsigned long long right_val = right_census[i * W + j_right];
             
             // XOR and popcount (Hamming distance)
             const unsigned long long xor_val = left_val ^ right_val;
@@ -137,7 +123,7 @@ def hamming_cost_gpu(left_census: np.ndarray, right_census: np.ndarray,
     
     hamming_kernel(
         grid_size, block_size,
-        (left_census, right_census, cost_volume, H, W, max_disparity)
+        (left_census, right_census, out, H, W, max_disparity)
     )
     
-    return cost_volume
+    return out

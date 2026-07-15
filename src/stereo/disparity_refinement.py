@@ -224,3 +224,185 @@ def refine_disparity_cpu(cost_volume: np.ndarray, lr_check: bool = True,
     disparity = hole_filling_cpu(disparity, combined_validity)
     
     return disparity
+
+
+def refine_disparity_gpu(cost_volume, disparity_out=None, integer_out=None,
+                         validity_out=None, filled_out=None, lr_check: bool = True,
+                         lr_tolerance: int = 1,
+                         confidence_threshold: float = 0.7):
+    """Refine disparity entirely on GPU using caller-owned output buffers."""
+    if not USE_CUPY:
+        logger.warning("CuPy not available, falling back to CPU")
+        return refine_disparity_cpu(
+            cost_volume, lr_check, lr_tolerance, confidence_threshold
+        )
+    if not isinstance(cost_volume, cp.ndarray):
+        raise TypeError("refine_disparity_gpu requires a GPU-owned cost volume")
+
+    height, width, disparities = cost_volume.shape
+    image_shape = (height, width)
+    if disparity_out is None:
+        disparity_out = cp.empty(image_shape, dtype=cp.float32)
+    if integer_out is None:
+        integer_out = cp.empty(image_shape, dtype=cp.int32)
+    if validity_out is None:
+        validity_out = cp.empty(image_shape, dtype=cp.uint8)
+    if filled_out is None:
+        filled_out = cp.empty(image_shape, dtype=cp.float32)
+
+    winner_kernel = cp.RawKernel(r'''
+    extern "C" __global__
+    void winner_takes_all_kernel(
+        const float* __restrict__ cost_volume,
+        int* __restrict__ integer_disparity,
+        const int pixels,
+        const int disparities
+    ) {
+        const int pixel = blockIdx.x * blockDim.x + threadIdx.x;
+        if (pixel >= pixels) return;
+
+        const int offset = pixel * disparities;
+        float best_cost = cost_volume[offset];
+        int best_disparity = 0;
+        for (int d = 1; d < disparities; d++) {
+            const float cost = cost_volume[offset + d];
+            if (cost < best_cost) {
+                best_cost = cost;
+                best_disparity = d;
+            }
+        }
+        integer_disparity[pixel] = best_disparity;
+    }
+    ''', 'winner_takes_all_kernel')
+
+    refinement_kernel = cp.RawKernel(r'''
+    extern "C" __global__
+    void disparity_refinement_kernel(
+        const float* __restrict__ cost_volume,
+        const int* __restrict__ integer_disparity,
+        float* __restrict__ disparity,
+        unsigned char* __restrict__ validity,
+        const int H,
+        const int W,
+        const int D,
+        const int lr_check,
+        const int lr_tolerance,
+        const float confidence_threshold
+    ) {
+        const int pixel = blockIdx.x * blockDim.x + threadIdx.x;
+        const int pixels = H * W;
+        if (pixel >= pixels) return;
+
+        const int d = integer_disparity[pixel];
+        const int offset = pixel * D;
+        float refined = (float)d;
+        if (d > 0 && d < D - 1) {
+            const float c_minus = cost_volume[offset + d - 1];
+            const float c_center = cost_volume[offset + d];
+            const float c_plus = cost_volume[offset + d + 1];
+            const float denominator = 2.0f * (c_minus - 2.0f * c_center + c_plus);
+            if (fabsf(denominator) > 1e-6f) {
+                refined += (c_minus - c_plus) / denominator;
+            }
+        }
+
+        bool valid = true;
+        if (lr_check) {
+            const int column = pixel % W;
+            const int row = pixel / W;
+            const int right_column = (int)(column - refined);
+            if (right_column < 0 || right_column >= W) {
+                valid = false;
+            } else {
+                const int right_disparity = integer_disparity[row * W + right_column];
+                if (fabsf(refined - (float)right_disparity) > (float)lr_tolerance) {
+                    valid = false;
+                }
+            }
+        }
+
+        const float minimum = cost_volume[offset + d];
+        float second_minimum = 1e30f;
+        for (int candidate = 0; candidate < D; candidate++) {
+            if (candidate == d) continue;
+            second_minimum = fminf(second_minimum, cost_volume[offset + candidate]);
+        }
+        if (minimum > 0.0f) {
+            const float peak_ratio = 1.0f - minimum / (second_minimum + 1e-6f);
+            if (peak_ratio < confidence_threshold) valid = false;
+        }
+
+        disparity[pixel] = refined;
+        validity[pixel] = valid ? 1 : 0;
+    }
+    ''', 'disparity_refinement_kernel')
+
+    horizontal_fill_kernel = cp.RawKernel(r'''
+    extern "C" __global__
+    void horizontal_hole_fill_kernel(
+        const float* __restrict__ disparity,
+        const unsigned char* __restrict__ validity,
+        float* __restrict__ filled,
+        const int H,
+        const int W
+    ) {
+        const int row = blockIdx.x * blockDim.x + threadIdx.x;
+        if (row >= H) return;
+
+        float last_valid = 0.0f;
+        const int offset = row * W;
+        for (int column = 0; column < W; column++) {
+            const int pixel = offset + column;
+            if (validity[pixel]) last_valid = disparity[pixel];
+            filled[pixel] = last_valid;
+        }
+    }
+    ''', 'horizontal_hole_fill_kernel')
+
+    vertical_fill_kernel = cp.RawKernel(r'''
+    extern "C" __global__
+    void vertical_hole_fill_kernel(
+        float* __restrict__ filled,
+        const unsigned char* __restrict__ validity,
+        const int H,
+        const int W
+    ) {
+        const int column = blockIdx.x * blockDim.x + threadIdx.x;
+        if (column >= W) return;
+
+        float last_valid = 0.0f;
+        for (int row = 0; row < H; row++) {
+            const int pixel = row * W + column;
+            if (validity[pixel]) last_valid = filled[pixel];
+            else filled[pixel] = last_valid;
+        }
+    }
+    ''', 'vertical_hole_fill_kernel')
+
+    pixels = height * width
+    threads = 256
+    pixel_blocks = (pixels + threads - 1) // threads
+    winner_kernel(
+        (pixel_blocks,), (threads,),
+        (cost_volume, integer_out, pixels, disparities),
+    )
+    refinement_kernel(
+        (pixel_blocks,), (threads,),
+        (
+            cost_volume, integer_out, disparity_out, validity_out,
+            height, width, disparities, int(lr_check), lr_tolerance,
+            confidence_threshold,
+        ),
+    )
+
+    row_blocks = (height + threads - 1) // threads
+    horizontal_fill_kernel(
+        (row_blocks,), (threads,),
+        (disparity_out, validity_out, filled_out, height, width),
+    )
+    column_blocks = (width + threads - 1) // threads
+    vertical_fill_kernel(
+        (column_blocks,), (threads,),
+        (filled_out, validity_out, height, width),
+    )
+    return filled_out

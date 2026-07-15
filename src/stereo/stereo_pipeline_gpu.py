@@ -1,6 +1,7 @@
 """Full GPU SGM stereo pipeline using CuPy RawKernels."""
 
 import numpy as np
+from ..core.memory_manager import GPUBufferManager
 from ..utils.logger import get_logger
 
 try:
@@ -12,9 +13,9 @@ except ImportError:
 
 from .census_transform import census_transform_gpu
 from .matching_cost import hamming_cost_gpu
-from .cost_volume import build_cost_volume_gpu, refine_cost_volume_gpu
+from .cost_volume import refine_cost_volume_gpu
 from .path_aggregation import aggregate_paths_gpu
-from .disparity_refinement import refine_disparity_cpu  # Temporarily use CPU for refinement
+from .disparity_refinement import refine_disparity_gpu
 from .bilateral_filter import bilateral_filter_gpu
 from .temporal_smoother import TemporalSmootherGPU
 
@@ -24,7 +25,7 @@ logger = get_logger(__name__)
 class StereoPipelineGPU:
     """Full 8-path SGM stereo pipeline on GPU."""
     
-    def __init__(self, config: dict):
+    def __init__(self, config: dict, gpu_manager: GPUBufferManager | None = None):
         """
         Initialize GPU SGM pipeline.
         
@@ -37,6 +38,7 @@ class StereoPipelineGPU:
             raise RuntimeError("CuPy not available for GPU SGM pipeline")
         
         self.config = config
+        self.gpu_manager = gpu_manager or GPUBufferManager(config)
         
         # SGM parameters
         self.census_window = config.get('sgm_census_window', 5)
@@ -57,14 +59,14 @@ class StereoPipelineGPU:
         if self.temporal_smoothing:
             self.smoother = TemporalSmootherGPU(
                 alpha=config.get('sgm_temporal_alpha', 0.3),
-                motion_weight=config.get('sgm_temporal_motion_weight', 0.5)
+                motion_weight=config.get('sgm_temporal_motion_weight', 0.5),
+                buffer_manager=self.gpu_manager,
             )
         
         logger.info(f"GPU SGM pipeline initialized: census={self.census_window}, "
                    f"max_disp={self.max_disparity}, lr_check={self.lr_check}")
     
-    def compute_disparity(self, left: np.ndarray, right: np.ndarray,
-                         motion_score: float = 0.0) -> np.ndarray:
+    def compute_disparity(self, left, right, motion_score: float = 0.0):
         """
         Compute disparity map from left/right stereo pair.
         
@@ -79,54 +81,82 @@ class StereoPipelineGPU:
         
         Returns
         -------
-        np.ndarray
-            Disparity map (H, W), float32 (pixels)
+        cp.ndarray
+            Manager-owned disparity map (H, W), float32 (pixels)
         """
         logger.debug("Computing GPU SGM disparity")
         
-        # Convert to GPU arrays
-        left_gpu = cp.asarray(left, dtype=cp.uint8)
-        right_gpu = cp.asarray(right, dtype=cp.uint8)
+        frame = self.gpu_manager.prepare_stereo_frame(
+            left, right, self.max_disparity
+        )
         
         # 1. Census transform (GPU)
-        left_census, right_census = census_transform_gpu(left_gpu, right_gpu, self.census_window)
+        left_census, right_census = census_transform_gpu(
+            frame.left,
+            frame.right,
+            self.census_window,
+            left_out=self.gpu_manager.left_census_buffer,
+            right_out=self.gpu_manager.right_census_buffer,
+        )
         
         # 2. Hamming cost volume (GPU)
-        cost_volume = hamming_cost_gpu(left_census, right_census, self.max_disparity)
+        cost_volume = hamming_cost_gpu(
+            left_census,
+            right_census,
+            self.max_disparity,
+            out=self.gpu_manager.cost_volume_buffer,
+        )
         
         # 3. Cost volume refinement (GPU)
         cost_volume = refine_cost_volume_gpu(cost_volume)
         
         # 4. 8-path aggregation (GPU)
-        cost_volume = aggregate_paths_gpu(cost_volume, self.p1_penalty, self.p2_penalty)
+        path_cost = aggregate_paths_gpu(
+            cost_volume,
+            self.p1_penalty,
+            self.p2_penalty,
+            out=self.gpu_manager.path_cost_buffer,
+        )
         
-        # 5. Disparity refinement (temporarily CPU, will be GPU)
-        cost_volume_cpu = cp.asnumpy(cost_volume)
-        disparity = refine_disparity_cpu(
-            cost_volume_cpu,
+        # 5. Disparity refinement (GPU)
+        current = refine_disparity_gpu(
+            path_cost,
+            disparity_out=self.gpu_manager.disparity_buffer,
+            integer_out=self.gpu_manager.integer_disparity_buffer,
+            validity_out=self.gpu_manager.validity_buffer,
+            filled_out=self.gpu_manager.disparity_scratch_buffer,
             lr_check=self.lr_check,
             lr_tolerance=self.lr_tolerance,
-            confidence_threshold=self.confidence_threshold
+            confidence_threshold=self.confidence_threshold,
         )
-        disparity_gpu = cp.asarray(disparity, dtype=cp.float32)
         
         # 6. Bilateral filter (GPU)
         if self.bilateral_filter:
-            disparity_gpu = bilateral_filter_gpu(
-                disparity_gpu, left_gpu,
+            current = bilateral_filter_gpu(
+                current,
+                frame.left,
                 spatial_sigma=self.spatial_sigma,
-                range_sigma=self.range_sigma
+                range_sigma=self.range_sigma,
+                out=self.gpu_manager.disparity_buffer,
             )
         
         # 7. Temporal smoothing (GPU)
         if self.temporal_smoothing:
-            disparity_gpu = self.smoother.smooth(disparity_gpu, left_gpu, motion_score)
+            temporal_out = (
+                self.gpu_manager.disparity_scratch_buffer
+                if current is self.gpu_manager.disparity_buffer
+                else self.gpu_manager.disparity_buffer
+            )
+            current = self.smoother.smooth(
+                current, frame.left, motion_score, out=temporal_out
+            )
         
-        return cp.asnumpy(disparity_gpu)
+        self.gpu_manager.set_disparity(current)
+        return current
     
-    def compute_depth(self, left: np.ndarray, right: np.ndarray,
+    def compute_depth(self, left, right,
                      baseline: float, focal_length: float,
-                     motion_score: float = 0.0) -> np.ndarray:
+                     motion_score: float = 0.0):
         """
         Compute depth map from left/right stereo pair.
         
@@ -145,13 +175,32 @@ class StereoPipelineGPU:
         
         Returns
         -------
-        np.ndarray
-            Depth map (H, W), float32 (meters)
+        cp.ndarray
+            Manager-owned depth map (H, W), float32 (meters)
         """
         disparity = self.compute_disparity(left, right, motion_score)
-        
-        # Convert disparity to depth: depth = (baseline * focal_length) / disparity
-        depth = (baseline * focal_length) / (disparity + 1e-6)
-        depth[disparity <= 0] = 0.0
-        
+
+        depth_kernel = cp.RawKernel(r'''
+        extern "C" __global__
+        void disparity_to_depth_kernel(
+            const float* __restrict__ disparity,
+            float* __restrict__ depth,
+            const int size,
+            const float focal_baseline
+        ) {
+            const int index = blockIdx.x * blockDim.x + threadIdx.x;
+            if (index >= size) return;
+            const float value = disparity[index];
+            depth[index] = value > 0.0f ? focal_baseline / (value + 1e-6f) : 0.0f;
+        }
+        ''', 'disparity_to_depth_kernel')
+
+        depth = self.gpu_manager.depth_buffer
+        size = disparity.size
+        threads = 256
+        blocks = (size + threads - 1) // threads
+        depth_kernel(
+            (blocks,), (threads,),
+            (disparity, depth, size, baseline * focal_length),
+        )
         return depth
